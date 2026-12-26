@@ -1,6 +1,6 @@
 # clausecheck: recon -> plan -> work -> independent clause-by-clause check -> fix
 name: matterx-clausecheck
-model_api: google-cloud/claude-opus-5-5
+model_api: google-cloud/gemini-4-neon
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
@@ -10,4 +10,4 @@ env:
   WORK_EFFORT: "high"
   VERIFY_EFFORT: "high"
   MAX_FIX_ROUNDS: "2"
-  COST_BUDGET_USD: "12"
+  COST_BUDGET_USD: "10"

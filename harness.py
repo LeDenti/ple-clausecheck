@@ -96,6 +96,13 @@ MAX_FIX_ROUNDS = env_int("MAX_FIX_ROUNDS", 2)
 COST_BUDGET_USD = env_float("COST_BUDGET_USD", 12.0)
 # turn limits per step
 PLAN_TURNS = env_int("PLAN_TURNS", 30)
+# model calls allowed to write missing deliverables from the work already done
+WRITE_TURNS = env_int("WRITE_TURNS", 30)
+WRITE_NUDGE_EVERY = env_int("WRITE_NUDGE_EVERY", 4)
+# share of the work step's budget and time after which a deliverable that does
+# not exist yet must be written first (reading is blocked until it exists)
+DRAFT_SHARE = env_float("DRAFT_SHARE", 0.4)
+DRAFT_CHECK_EVERY = env_int("DRAFT_CHECK_EVERY", 2)
 WORK_TURNS = env_int("WORK_TURNS", 250)
 VERIFY_TURNS = env_int("VERIFY_TURNS", 40)
 FIX_TURNS = env_int("FIX_TURNS", 80)
@@ -129,6 +136,10 @@ def price() -> tuple[float, float, float]:
   )
 
 
+class NoModelOutput(RuntimeError):
+  """Raised when every model call failed, so the evaluator runs the task again."""
+
+
 class Ledger:
   """Adds up the tokens and estimated cost of every model call, by step."""
 
@@ -136,6 +147,7 @@ class Ledger:
     self.steps: dict[str, list[int]] = {}
     self.cost = 0.0
     self.calls = 0
+    self.out = 0
     self.p_in, self.p_out, self.p_cached = price()
 
   def add(self, step: str, usage: Any) -> None:
@@ -152,6 +164,7 @@ class Ledger:
     row[2] += cached
     row[3] += 1
     self.calls += 1
+    self.out += out
     self.cost += (
         (prompt - cached) * self.p_in
         + cached * self.p_cached
@@ -388,6 +401,127 @@ print(json.dumps(report))
 """
 
 
+# Last resort for a deliverable the model never wrote: a missing file scores 0, a
+# package of the work done so far may score something. Only zip and text formats.
+PACKABLE = (".zip", ".md", ".txt")
+PACK = """
+import json, os, sys, zipfile
+paths, work, summary_path = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3]
+try:
+    summary = open(summary_path, encoding="utf-8").read()
+except OSError:
+    summary = ""
+note = "# Partial deliverable\\n\\nThe full deliverable could not be finished in time. Work done so far:\\n\\n" + summary
+KEEP = (".xlsx", ".xlsm", ".docx", ".pdf", ".md", ".csv", ".json", ".txt", ".py", ".png", ".ifc", ".dxf")
+for p in paths:
+    os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+    if p.lower().endswith((".md", ".txt")):
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(note)
+        print("wrote", p)
+        continue
+    files = []
+    for base in (work, os.path.dirname(p)):
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, names in os.walk(base):
+            if root.count(os.sep) - base.count(os.sep) >= 2:
+                dirs[:] = []
+            for n in sorted(names):
+                f = os.path.join(root, n)
+                if f != p and n.lower().endswith(KEEP) and os.path.getsize(f) < 20 * 2**20:
+                    files.append((f, os.path.relpath(f, base)))
+    with zipfile.ZipFile(p, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("NOTES.md", note)
+        seen = {"NOTES.md"}
+        for f, arc in files[:60]:
+            if arc not in seen:
+                seen.add(arc)
+                z.write(f, arc)
+    print("packed", p, len(seen), "files")
+"""
+
+# A model that wrote its build script but never ran it leaves the deliverable
+# missing (seen on mv-conveyance): run the scripts written during the run that
+# name a missing deliverable, newest first, each version once.
+RUNSCRIPTS = """
+import json, os, subprocess, sys, time
+paths, roots = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+start, timeout, seen_path, skip = sys.argv[3], float(sys.argv[4]), sys.argv[5], sys.argv[6]
+t0 = os.path.getmtime(start) if os.path.exists(start) else 0
+try:
+    seen = json.load(open(seen_path))
+except (OSError, ValueError):
+    seen = {}
+names = [os.path.basename(p) for p in paths]
+dirs_ = [os.path.basename(os.path.dirname(p)) for p in paths]
+cands = []
+for base in roots:
+    if not os.path.isdir(base):
+        continue
+    for root, dirs, files in os.walk(base):
+        if root.startswith(skip) or root.count(os.sep) - base.count(os.sep) >= 2:
+            dirs[:] = []
+            if root.startswith(skip):
+                continue
+        for n in files:
+            f = os.path.join(root, n)
+            if not n.endswith(".py") or f in [c[2] for c in cands]:
+                continue
+            try:
+                m = os.path.getmtime(f)
+                if m <= t0 or seen.get(f) == m or os.path.getsize(f) > 2 * 2**20:
+                    continue
+                text = open(f, encoding="utf-8", errors="ignore").read()
+            except OSError:
+                continue
+            hits = 2 * sum(x in text for x in names if x) + sum(x in text for x in dirs_ if x)
+            if hits >= 2:
+                cands.append((hits, m, f))
+cands.sort(reverse=True)
+ran = []
+deadline = time.time() + timeout
+for hits, m, f in cands[:3]:
+    rest = deadline - time.time()
+    if rest < 10:
+        break
+    seen[f] = m
+    try:
+        r = subprocess.run([sys.executable, f], cwd=os.path.dirname(f), capture_output=True, text=True, timeout=rest)
+        ran.append({"script": f, "rc": r.returncode, "tail": (r.stdout[-300:] + "\\n" + r.stderr[-1200:]).strip()})
+    except subprocess.TimeoutExpired:
+        ran.append({"script": f, "rc": "timeout", "tail": ""})
+    if all(os.path.exists(p) for p in paths):
+        break
+try:
+    json.dump(seen, open(seen_path, "w"))
+except OSError:
+    pass
+print(json.dumps({"ran": ran, "missing": [p for p in paths if not os.path.exists(p)]}))
+"""
+
+PY_WRITES = ("zipfile", "writestr", ".save(", "to_csv", "to_excel", ".write(", "savefig", "copyfile", "copy2",
+             "'w'", '"w"', "'wb'", '"wb"', "'a'", '"a"')
+SH_WRITES = (">", "tee ", "cp ", "mv ", "zip ", "mkdir ")
+
+
+def writes(name: str, args: Any, paths: list[str]) -> bool:
+  """Whether a tool call may write files (allowed while reading is blocked)."""
+  if name in ("write_file", "edit_file"):
+    return True
+  if name == "read_file":
+    return False
+  if name not in ("bash", "exec"):
+    return True  # MCP tools: records may be deliverables
+  cmd = str(args.get("command", "")) if isinstance(args, dict) else ""
+  if re.search(r"python3?\s+" + re.escape(WORK_TMP) + r"/\S+\.py", cmd):
+    return True  # running a script it wrote
+  if "python" in cmd:
+    return any(m in cmd for m in PY_WRITES)
+  shell = re.sub(r"\d?>&\d|\d>\s*/dev/null|&>\s*/dev/null", "", cmd)
+  return any(m in shell for m in SH_WRITES)
+
+
 def roots_for(workdir: str, paths: list[str]) -> list[str]:
   roots = [workdir, "/app", "/filesystem", "/data", "/workspace", "/mnt/data"]
   for p in paths:
@@ -455,7 +589,9 @@ a file inspection, a count)}}. Every clause that asks for something must be cove
 - "method": the engineering method, step by step, with the governing equations, standards and units.
 - "units": the unit system to report in, and conversions that need care.
 - "assumptions": what you had to assume, to be stated explicitly in the deliverables.
-- "risks": what is most likely to go wrong."""
+- "risks": what is most likely to go wrong.
+List in "requirements" every hard limit and the cases or scenarios it applies to, and when the task has an \
+objective (minimise or maximise), say so in "method" with the design options to search."""
 
 WORKER = """You are an expert engineer doing a task in a Linux container. Your tools act inside it: bash, read_file, \
 write_file and edit_file. """ + COMMON + """
@@ -474,6 +610,18 @@ real files of that format; check them by opening them again.
 one yourself before you finish.
 - A reviewer will check every clause of the task, so do not leave any part out. Keep numbers consistent across \
 deliverables (the same value in a memo and its spreadsheet).
+- Hard limits are pass/fail gates: one violated limit in one case usually loses most of the credit, however good the \
+rest is. Before you finish, check every hard limit in every case, scenario or load combination the task names, with \
+one script, and fix the design until all pass.
+- Generate every reported number from one script that is the single source of truth, and write all deliverables \
+(report, spreadsheet, drawing, schedule) from it. The values you report must equal what a checker recomputes from \
+your own design files. After writing, re-read the files and cross-check the key values between them.
+- When the task asks to minimise or maximise something (cost, savings, weight, energy), search the options \
+systematically in code: enumerate every feasible combination the inputs allow (or a fine grid), keep only those \
+that pass all hard limits, and pick the best. Do not stop at a few hand-picked options; small gaps from the optimum \
+can fail an acceptance threshold.
+- When the task asks for a register or list of constraints, requirements or criteria, include every one the \
+documents impose, the obvious ones too (geometry, heights, code factors, governing case), each with its source.
 - Stop any background process you started before you finish.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
@@ -492,8 +640,12 @@ Check the work as a checker signs off a calculation package:
 2. Each numbered clause of the task (C1, C2, ...) that asks for something is met. Find the evidence in the files.
 3. Recompute at least three of the key results yourself with python3, from the input files, and compare.
 4. Check units and dimensions: every reported value has a unit, conversions are right, and magnitudes are plausible.
-5. Check the stated constraints and limits (code limits, capacities, dates, counts) are actually satisfied.
-6. Check internal consistency: the same value is the same everywhere; totals add up.
+5. Check the stated constraints and limits (code limits, capacities, dates, counts) are actually satisfied, in every \
+case, scenario or load combination the task names, not only the governing one you expect.
+6. Check internal consistency: the same value is the same everywhere; totals add up; reported values equal what you \
+recompute from the deliverable's own design data.
+7. When the task has an objective (minimise or maximise), check that the options were searched systematically and \
+that no simple feasible alternative does better.
 
 Reply with one JSON object in a ```json block:
 {{"verdict": "PASS" or "FIX",
@@ -503,6 +655,38 @@ Reply with one JSON object in a ```json block:
 Mark an item blocking when it would lose credit: a missing deliverable or part, a wrong number, a broken file, a \
 violated constraint, a wrong unit. List only real problems; do not ask for cosmetic changes. Use PASS only when \
 nothing is blocking."""
+
+WRITE_NOW = """These deliverables do not exist yet:
+{paths}
+
+Write them now, at exactly these paths, from the work you already have (your scripts and results in {work}). Do not \
+read the source documents again and do not start new analysis: your next tool call must create a deliverable (for \
+office or zip formats, one Python script that builds the files and runs). Where a value is still unknown, use your \
+best estimate and say so in the file. A complete deliverable with stated limits scores; a missing file scores 0. \
+Then reply with a short summary."""
+
+DRAFT_NOW = """Time check: a good share of this step's time and budget is used and these deliverables do not exist yet:
+{paths}
+Write a first complete version of each now, at exactly these paths, from what you have (for office or zip formats, \
+one Python script in {work} that builds the files, then run it). Use your best estimates where values are still \
+open and say so in the files. Reading tools are blocked until the files exist; after that you can improve them."""
+
+DRAFT_DONE = """The deliverables now exist. Reading is allowed again: improve them where it matters, and keep every \
+file valid at each step."""
+
+BLOCKED = """error: reading is blocked until these deliverables exist:
+{paths}
+Write them now from what you already have: write_file, edit_file, a command that writes files, or running a script \
+in {work} still work."""
+
+WRITE_NUDGE = """STOP reading. These deliverables still do not exist:
+{paths}
+Your next tool call must write them, with what you have now. A missing file scores 0."""
+
+SCRIPT_RAN = """
+The harness ran your script {script} (exit {rc}); the deliverables are still missing. Its output ends with:
+{tail}
+Fix the script and run it (python3 {script}) in your next tool call."""
 
 FIX = """An independent checker reviewed your deliverables against the task. Fix every blocking finding below, in \
 the files themselves, then check the result again. Where you are sure a finding is wrong, keep your result and say \
@@ -543,6 +727,14 @@ class Role(core.Agent):
     # only the worker's text may become the final message
     self.final = final
     self.text = ""
+    # deliverables that must be written before anything is read again
+    self.write_only: list[str] = []
+
+  async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+    if self.write_only and not writes(name, args, self.write_only):
+      await self.session.log(f"{self.name}: read blocked ({name})")
+      return BLOCKED.format(paths="\n".join(f"- {p}" for p in self.write_only[:30]), work=WORK_TMP)
+    return await super().run_tool(name, args)
 
   async def report(self, reply: Any) -> None:
     await super().report(reply)
@@ -560,6 +752,8 @@ class Role(core.Agent):
       stop_at: float,
       max_turns: int,
       budget: float | None = None,
+      nudge: Any = None,
+      nudge_every: int = 0,
   ) -> str:
     """Sends `content` and runs the tool loop until the model answers.
 
@@ -631,6 +825,12 @@ class Role(core.Agent):
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if nudge is not None and nudge_every and turns % nudge_every == 0:
+        extra = await nudge()
+        if extra is None:  # nothing left to write: stop here
+          return await self.wrap("The deliverables now exist.", stop_at)
+        if extra:
+          self.messages[-1]["content"] += "\n\n" + extra
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -844,7 +1044,7 @@ class Harness:
         + "\n\nInspect the files, then reply with the plan as one JSON object.",
         stop_at,
         PLAN_TURNS,
-        self.budget(0.15),
+        self.budget(0.12),
     )
     self.plan_text = text or ""
     self.plan = extract_json(self.plan_text)
@@ -880,6 +1080,135 @@ class Harness:
     return verdict
 
   @staticmethod
+  def missing(report: dict[str, Any]) -> list[str]:
+    return [
+        str(d.get("path"))
+        for d in report.get("deliverables", [])
+        if isinstance(d, dict) and d.get("problem") == "missing"
+    ]
+
+  def draft_nudge(self, worker: Any, budget: float, stop_at: float) -> Any:
+    """Past DRAFT_SHARE of the work step, has missing deliverables written first."""
+    cost0, left0 = self.ledger.cost, self.left()
+    due_cost = cost0 + DRAFT_SHARE * max(0.0, budget - cost0)
+    due_left = left0 - DRAFT_SHARE * max(0.0, left0 - stop_at)
+    state = {"done": False}
+
+    async def nudge() -> str:
+      if state["done"] or (self.ledger.cost < due_cost and self.left() > due_left):
+        return ""
+      still = self.missing(await self.do_check())
+      if not still:
+        state["done"] = True
+        if worker.write_only:
+          worker.write_only = []
+          await self.log(f"draft: written; reading allowed again; {self.ledger.line()}")
+          return DRAFT_DONE
+        return ""
+      if not worker.write_only:
+        await self.log(f"draft: {len(still)} missing at the deadline, reading blocked; {self.ledger.line()}")
+      worker.write_only = still
+      return DRAFT_NOW.format(paths="\n".join(f"- {p}" for p in still[:30]), work=WORK_TMP)
+
+    return nudge
+
+  async def write_missing(self, worker: Any, report: dict[str, Any], budget: float, why: str) -> str:
+    """Has the worker write deliverables that do not exist yet; returns its summary or ""."""
+    paths = self.missing(report)
+    if not paths or self.left() < 240:
+      return ""
+    # a missing file scores 0: allow a small overrun rather than none at all
+    budget = max(budget, self.ledger.cost + self.budget(0.12))
+    await self.log(f"write now ({why}): {len(paths)} missing; {self.ledger.line()}")
+
+    async def nudge() -> str | None:
+      still = self.missing(await self.do_check())
+      if not still:
+        return None
+      ran = await self.run_scripts(still, min(240.0, self.left() - 180))
+      if ran is not None:
+        if not ran.get("missing"):
+          return None
+        still = ran["missing"]
+      await self.log(f"write now: still {len(still)} missing, nudging")
+      worker.write_only = still
+      text = WRITE_NUDGE.format(paths="\n".join(f"- {p}" for p in still[:30]))
+      for r in (ran or {}).get("ran") or []:
+        text += SCRIPT_RAN.format(script=r.get("script"), rc=r.get("rc"), tail=core.clip(str(r.get("tail") or ""), 1500))
+      return text
+
+    # reading the sources again is what used the budget: write tools only
+    tools = worker.tools
+    worker.tools = [t for t in tools if t["function"]["name"] != "read_file"]
+    worker.write_only = paths
+    try:
+      text = await worker.converse(
+          WRITE_NOW.format(paths="\n".join(f"- {p}" for p in paths[:30]), work=WORK_TMP),
+          stop_at=60,
+          max_turns=WRITE_TURNS,
+          budget=budget,
+          nudge=nudge,
+          nudge_every=WRITE_NUDGE_EVERY,
+      )
+    finally:
+      worker.tools = tools
+      worker.write_only = []
+    await self.log(f"write now done; {self.ledger.line()}")
+    return text
+
+  async def run_scripts(self, paths: list[str], timeout: float) -> dict[str, Any] | None:
+    """Runs the model's own build scripts for missing deliverables; None if none ran."""
+    if not paths or timeout < 20:
+      return None
+    roots = [WORK_TMP, self.session.workdir] + sorted({os.path.dirname(p) for p in paths})
+    command = (
+        "python3 - "
+        + " ".join(
+            shlex.quote(a)
+            for a in (
+                json.dumps(paths), json.dumps(roots), f"{HARNESS_TMP}/start", str(int(timeout)),
+                f"{HARNESS_TMP}/scripts_ran.json", HARNESS_TMP,
+            )
+        )
+        + " <<'CLAUSERUN'\n" + RUNSCRIPTS + "\nCLAUSERUN"
+    )
+    try:
+      result = await self.session.exec(command, int(timeout) + 30)
+      lines = (result.get("output") or "").strip().splitlines()
+      data = json.loads(lines[-1]) if lines else None
+    except (taskbridge.TaskError, ValueError) as exc:
+      await self.log(f"run scripts failed: {exc}")
+      return None
+    if not isinstance(data, dict) or not data.get("ran"):
+      return None
+    for r in data["ran"]:
+      await self.log(f"ran {r.get('script')}: exit {r.get('rc')}")
+    await self.log(f"run scripts: {len(data.get('missing') or [])} still missing")
+    return data
+
+  async def pack_missing(self, report: dict[str, Any], summary: str) -> None:
+    """Last resort, in code: puts what exists in place of a missing deliverable."""
+    missing = self.missing(report)
+    if missing and self.ledger.out and self.left() > 60:
+      ran = await self.run_scripts(missing, self.left() - 45)
+      if ran is not None:
+        missing = [p for p in missing if p in (ran.get("missing") or [])]
+    paths = [p for p in missing if p.lower().endswith(PACKABLE)]
+    if not paths or self.left() < 30 or self.ledger.out == 0:  # no output: the task is rerun
+      return
+    command = (
+        "python3 - "
+        + " ".join(shlex.quote(a) for a in (json.dumps(paths), WORK_TMP, f"{HARNESS_TMP}/summary.md"))
+        + " <<'CLAUSEPACK'\n" + PACK + "\nCLAUSEPACK"
+    )
+    try:
+      await self.session.write_file(f"{HARNESS_TMP}/summary.md", summary or "(no summary)")
+      result = await self.session.exec(command, 120)
+      await self.log("pack: " + (result.get("output") or "").strip()[-400:])
+    except taskbridge.TaskError as exc:
+      await self.log(f"pack failed: {exc}")
+
+  @staticmethod
   def findings(verdict: Any, report: dict[str, Any]) -> list[str]:
     out = [f"File check: {p}" for p in report.get("problems", [])]
     out += [f"File check: {w}" for w in report.get("warnings", [])]
@@ -897,32 +1226,59 @@ class Harness:
     return out
 
   async def run(self) -> str:
+    final = await self._run()
+    if self.ledger.out == 0:
+      # The rules rerun a harness that exits with an error before its model
+      # produced any output (up to three attempts); an empty `done` scores 0.
+      raise NoModelOutput(f"no model output; {self.ledger.line()}")
+    return final
+
+  async def _run(self) -> str:
     total = self.left()
     await self.do_recon()
     quick = total < QUICK_BELOW_SEC
     worker = self.role("work", WORKER, WORK_EFFORT, read_only=False, final=True)
 
     if quick:
-      summary = await worker.converse(self.session.instruction, 0, WORK_TURNS, COST_BUDGET_USD)
+      summary = await worker.converse(self.session.instruction, 0, WORK_TURNS, self.budget(0.85))
+      summary = await self.write_missing(
+          worker, await self.do_check(), COST_BUDGET_USD, "quick run"
+      ) or summary
       await self.log(f"quick run done; {self.ledger.line()}")
       return summary or self.session.final_message
 
     if USE_PLAN:
-      try:
-        await self.do_plan(stop_at=max(total * 0.85, total - 1800))
-      except taskbridge.TaskError as exc:
-        await self.log(f"plan failed: {exc}")
+      for attempt in (1, 2):
+        out = self.ledger.out
+        try:
+          await self.do_plan(stop_at=max(total * 0.85, total - 1800))
+        except taskbridge.TaskError as exc:
+          await self.log(f"plan failed: {exc}")
+        if self.plan_text or self.ledger.out > out:
+          break
+        await self.log(f"plan: no model output (attempt {attempt})")
 
+    work_stop = total * 0.30 if USE_VERIFY else 0
+    work_budget = self.budget(0.45 if USE_VERIFY else 0.7)
     summary = await worker.converse(
         self.task_block() + "\n\n# Plan\n\n" + self.plan_block(),
-        stop_at=total * 0.30 if USE_VERIFY else 0,
+        stop_at=work_stop,
         max_turns=WORK_TURNS,
-        budget=self.budget(0.65 if USE_VERIFY else 1.0),
+        budget=work_budget,
+        nudge=self.draft_nudge(worker, work_budget, work_stop),
+        nudge_every=DRAFT_CHECK_EVERY,
     )
+    worker.write_only = []
     await self.log(f"work done; {self.ledger.line()}")
+    # Neon tends to compute in scratch files and leave the deliverable for last:
+    # make sure a first version exists before the checks spend the rest.
+    summary = await self.write_missing(
+        worker, await self.do_check(), self.budget(0.6 if USE_VERIFY else 0.85), "after work"
+    ) or summary
 
     rounds = 0
     open_items: list[str] = []
+    previous: set[str] = set()
     while True:
       report = await self.do_check()
       verdict = None
@@ -932,7 +1288,12 @@ class Harness:
       open_items = found
       if not found or rounds >= MAX_FIX_ROUNDS:
         break
-      if self.left() < 600 or self.ledger.cost >= self.budget(0.97):
+      if rounds and set(found) == previous:
+        # the same defects after a fix: another round would only repeat it
+        await self.log("fix: the same findings again, stopping")
+        break
+      previous = set(found)
+      if self.left() < 600 or self.ledger.cost >= self.budget(0.85):
         break
       rounds += 1
       summary = (
@@ -940,7 +1301,7 @@ class Harness:
               FIX.format(findings="\n".join(f"- {f}" for f in found)),
               stop_at=60 if rounds >= MAX_FIX_ROUNDS else max(120, self.left() * 0.35),
               max_turns=FIX_TURNS,
-              budget=COST_BUDGET_USD,
+              budget=self.budget(0.85),
           )
           or summary
       )
@@ -951,7 +1312,23 @@ class Harness:
         open_items = [f"File check: {p}" for p in report.get("problems", [])]
         break
 
+    # last chance: the reserve of the budget is kept for this
+    report = await self.do_check()
+    if self.missing(report):
+      summary = await self.write_missing(worker, report, COST_BUDGET_USD, "before the end") or summary
+      report = await self.do_check()
+      if self.missing(report):
+        await self.pack_missing(report, summary)
+        report = await self.do_check()
+      open_items = [f"File check: {p}" for p in report.get("problems", [])]
     final = summary or self.session.final_message
+    if not final:
+      # the graders read the final message: never leave it empty
+      done = [
+          str(d.get("path")) for d in report.get("deliverables", [])
+          if isinstance(d, dict) and not d.get("problem")
+      ]
+      final = "Deliverables written:\n" + "\n".join(f"- {p}" for p in done) if done else ""
     hard = [f for f in open_items if f.startswith("File check:")]
     if hard and final:
       final += "\n\nKnown open issues:\n" + "\n".join(f"- {f[12:]}" for f in hard[:10])
