@@ -19,6 +19,13 @@ Every step stops on a time share, a turn limit and an estimated cost budget, so 
 rather than being cut off. The harness never reads graders or reference answers, and never branches on a task's
 identity.
 
+## Dev-set results in this repository
+
+`artifacts/` holds one of the 29 dev tasks, `mv-conveyance-study`, exported by `eval/run.py` from this version of the
+harness (local score 0.288). The other 28 tasks were not run with this version and count as 0.
+The optional, ungraded `trajectory.json` is left out because it quotes documents from the gated dataset, whose terms
+forbid reposting them. The graded files are exactly as exported.
+
 ## Files
 
 | File | Purpose |
@@ -30,6 +37,7 @@ identity.
 | `tests/mock_run.py` | End-to-end test with a fake evaluator and a scripted fake model (no Docker, no key) |
 | `analysis/figures.py` | The write-up figures from `eval/run.py` results |
 | `artifacts/` | Dev-set outputs exported by `eval/run.py` |
+| `writeup/WRITEUP.md` | Early outline only. The finished write-up is on Kaggle; this file is left as it was so that the harness files stay identical to those of the exported run |
 
 ## Settings (`env:` in `submission.yaml`)
 
